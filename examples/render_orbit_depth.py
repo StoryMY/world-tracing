@@ -36,7 +36,7 @@ def render(points, K, pivot, angle, height, width, radius):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--npz', required=True, type=Path)
-    p.add_argument('--out', required=True, type=Path, help='New output directory')
+    p.add_argument('--out', type=Path, default=None, help='Output directory (default: orbit/ beside the input NPZ)')
     p.add_argument('--frames', type=int, default=81)
     p.add_argument('--fps', type=float, default=16)
     p.add_argument('--start-angle', type=float, default=-20)
@@ -49,6 +49,8 @@ def main():
     p.add_argument('--far', type=float, help='Override each frame maximum depth')
     p.add_argument('--mp4', action='store_true', help='Encode using ffmpeg')
     args = p.parse_args()
+    if args.out is None:
+        args.out = args.npz.parent / 'orbit'
     if args.frames < 1 or args.fps <= 0 or args.splat_radius < 0:
         p.error('frames/fps must be positive; splat-radius must be nonnegative')
     with np.load(args.npz, allow_pickle=False) as data:
