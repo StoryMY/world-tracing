@@ -1,0 +1,106 @@
+"""Render a static World Tracing NPZ into grayscale orbit depth frames/video.
+
+Camera coordinates: right/down/forward. Positive yaw rotates the camera
+around the pivot about +Y. Angles include both endpoints (360 repeats frame 0).
+"""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import numpy as np
+from PIL import Image
+
+
+def render(points, K, pivot, angle, height, width, radius):
+    a = np.deg2rad(angle)
+    R = np.array([[np.cos(a),0,np.sin(a)], [0,1,0], [-np.sin(a),0,np.cos(a)]])
+    camera = pivot - R @ pivot
+    p = (points - camera) @ R
+    p = p[np.isfinite(p).all(1) & (p[:,2] > 1e-6)]
+    q = p @ K.T
+    uv = q[:,:2] / q[:,2:3]
+    keep = (uv[:,0] >= -radius-1) & (uv[:,0] <= width+radius) & (uv[:,1] >= -radius-1) & (uv[:,1] <= height+radius)
+    uv, p = uv[keep], p[keep]
+    xy = np.floor(uv).astype(np.int64)
+    depth = np.full(height*width, np.inf, dtype=np.float32)
+    for dy in range(-radius, radius+1):
+        for dx in range(-radius, radius+1):
+            if dx*dx + dy*dy > radius*radius:
+                continue
+            x, y = xy[:,0]+dx, xy[:,1]+dy
+            m = (x>=0)&(x<width)&(y>=0)&(y<height)
+            np.minimum.at(depth, y[m]*width+x[m], p[m,2])
+    return depth.reshape(height,width)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--npz', required=True, type=Path)
+    p.add_argument('--out', required=True, type=Path, help='New output directory')
+    p.add_argument('--frames', type=int, default=81)
+    p.add_argument('--fps', type=float, default=16)
+    p.add_argument('--start-angle', type=float, default=-20)
+    p.add_argument('--end-angle', type=float, default=20)
+    p.add_argument('--pivot', type=float, nargs=3, help='Override center XYZ')
+    p.add_argument('--width', type=int)
+    p.add_argument('--height', type=int)
+    p.add_argument('--splat-radius', type=int, default=1)
+    p.add_argument('--near', type=float, help='Override each frame minimum depth')
+    p.add_argument('--far', type=float, help='Override each frame maximum depth')
+    p.add_argument('--mp4', action='store_true', help='Encode using ffmpeg')
+    args = p.parse_args()
+    if args.frames < 1 or args.fps <= 0 or args.splat_radius < 0:
+        p.error('frames/fps must be positive; splat-radius must be nonnegative')
+    with np.load(args.npz, allow_pickle=False) as data:
+        xyz, mask, K = data['xyz'], data['mask'].astype(bool), data['K'].astype(float)
+    if xyz.ndim != 4 or xyz.shape[-1] != 3 or mask.shape != xyz.shape[:-1] or K.shape != (3,3):
+        p.error('Expected static xyz [L,H,W,3], mask [L,H,W], K [3,3]')
+    valid = mask & np.isfinite(xyz).all(-1) & (xyz[...,2]>0)
+    h, w = xyz.shape[1:3]
+    yy, xx = np.nonzero(valid[0])
+    if not len(xx):
+        p.error('Layer 0 has no valid points')
+    idx = np.argmin((yy-h//2)**2+(xx-w//2)**2)
+    pivot = np.array(args.pivot) if args.pivot else xyz[0,yy[idx],xx[idx]].astype(float)
+    width, height = args.width or w, args.height or h
+    if width < 1 or height < 1 or (args.mp4 and (width%2 or height%2)):
+        p.error('Dimensions must be positive and even for MP4')
+    # Uniform resize and centered framing preserve aspect ratio and geometry.
+    scale = min(width/w, height/h)
+    A = np.array([[scale,0,(width-scale*w)/2], [0,scale,(height-scale*h)/2], [0,0,1]])
+    K = A @ K
+    points = xyz[valid]
+    angles = np.linspace(args.start_angle,args.end_angle,args.frames)
+    args.out.mkdir(parents=True, exist_ok=False)
+    frame_ranges = []
+    for i, angle in enumerate(angles):
+        d = render(points,K,pivot,angle,height,width,args.splat_radius)
+        good = np.isfinite(d)
+        if not good.any():
+            p.error(f'Frame {i} has no visible geometry; adjust the camera trajectory')
+        np.save(args.out / f'depth_{i:04d}.npy', d)
+        near = args.near if args.near is not None else float(d[good].min())
+        far = args.far if args.far is not None else float(d[good].max())
+        if not np.isfinite([near,far]).all() or far < near:
+            p.error(f'Invalid near/far in frame {i}: {near}/{far}')
+        frame_ranges.append(dict(near=near, far=far))
+        gray = np.zeros(d.shape, dtype=np.uint8)
+        if far == near:
+            gray[good] = 255  # Constant-depth surface; avoid division by zero.
+        else:
+            gray[good] = (np.clip((far-d[good])/(far-near),0,1)*255).astype(np.uint8)
+        Image.fromarray(np.repeat(gray[...,None],3,axis=-1)).save(args.out / f'depth_{i:04d}.png')
+        Image.fromarray(good.astype(np.uint8)*255).save(args.out / f'mask_{i:04d}.png')
+    (args.out / 'camera.json').write_text(json.dumps(dict(pivot=pivot.tolist(),
+        center_pixel=[int(xx[idx]),int(yy[idx])], K=K.tolist(), angles=angles.tolist(),
+        fps=args.fps, normalization='per_frame_minmax', frame_ranges=frame_ranges,
+        near_override=args.near, far_override=args.far, coordinates='RDF',
+        camera_rule='R=yaw(angle); C=pivot-R@pivot; camera_points=(points-C)@R'), indent=2))
+    if args.mp4:
+        subprocess.run(['ffmpeg','-n','-framerate',str(args.fps),'-i',str(args.out/'depth_%04d.png'),
+            '-frames:v',str(args.frames),'-c:v','libx264','-crf','10','-pix_fmt','yuv420p',str(args.out/'orbit_depth.mp4')], check=True)
+    print(f'Saved {args.frames} frames to {args.out}; pivot={pivot}; per-frame min/max normalization')
+
+
+if __name__ == '__main__':
+    main()

@@ -9,16 +9,16 @@ Usage
     python examples/infer_rgba.py \
         --image examples/test_images/object/obj014_leather_briefcase.png \
         --ckpt  r107 \
-        --out   /tmp/wt_demo.rrd
+        --out   /tmp/wt_demo
 
     # single deterministic seed (fastest path)
     python examples/infer_rgba.py \
         --image examples/test_images/object/obj014_leather_briefcase.png \
         --ckpt  r107 \
         --seed  7 \
-        --out   /tmp/wt_demo.rrd
+        --out   /tmp/wt_demo
 
-Open the resulting ``.rrd`` with ``rerun /tmp/wt_demo.rrd`` (or simply double
+Open the resulting ``.rrd`` with ``rerun /tmp/wt_demo/preview.rrd`` (or simply double
 click in your file manager once the ``rerun-sdk`` viewer is installed).
 
 Hand-picked object samples live under ``examples/test_images/object/``;
@@ -40,6 +40,7 @@ import numpy as np
 import torch
 
 from wt import inference_diffusion, solve_intrinsics_from_xyz
+from wt.geometry_export import export_geometry
 from wt.checkpoint import DEFAULT_CONFIGS, build_model_and_load_ckpt
 from wt.cli import add_common_args, resolve_bg_color, resolve_seeds
 from wt.data import load_rgba_image, preprocess_rgba_for_model
@@ -59,10 +60,23 @@ def main():
     p.add_argument(
         "--image", required=True, type=Path, help="Path to RGB/RGBA image"
     )
-    add_common_args(p, default_out="infer_rgba.rrd", default_config=DEFAULT_CONFIGS["object"])
+    add_common_args(p, default_out="outputs", default_config=DEFAULT_CONFIGS["object"])
+    # Override only this entry point's shared --out argument.
+    p.set_defaults(out=None)
+    for action in p._actions:
+        if action.dest == "out":
+            action.help = "Output directory (default: outputs/<image stem>); always saves RRD, NPZ and PLY"
+    p.add_argument("--npz", type=Path, help="Optional override for the geometry NPZ path")
+    p.add_argument("--ply", type=Path, help="Optional override for the point-cloud PLY path")
     args = p.parse_args()
 
     seeds = resolve_seeds(args)
+    output_dir = args.out if args.out is not None else Path("outputs") / args.image.stem
+    rrd_path = output_dir / "preview.rrd"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    args.npz = args.npz or output_dir / "geometry.npz"
+    args.ply = args.ply or output_dir / "cloud.ply"
+    print(f"[wt] output directory: {output_dir}")
     if args.layer_timeline and len(seeds) > 1:
         raise SystemExit(
             "--layer-timeline is incompatible with the default multi-seed "
@@ -128,6 +142,15 @@ def main():
     K_for_viz = K_solved if K_solved is not None else intr_t[0].cpu().numpy()
 
     rgb_for_viz = (rgb_t[0].permute(1, 2, 0).cpu().numpy() * 255.0).astype(np.uint8)
+    for seed, xyz, mask in zip(seeds, seeds_xyz, seeds_mask):
+        K, _ = solve_intrinsics_from_xyz(xyz[0], mask[0], image_size=cfg["image_size"])
+        K = K if K is not None else intr_t[0].cpu().numpy()
+        def output_path(path):
+            if path is None or len(seeds) == 1:
+                return path
+            return path.with_name(f"{path.stem}_seed{seed}{path.suffix}")
+        export_geometry(xyz, mask, rgb_for_viz, K, seed=seed, config=args.config,
+                        npz=output_path(args.npz), ply=output_path(args.ply))
     if len(seeds) == 1:
         if args.layer_timeline:
             rec = init_recording_layer_timeline(
@@ -163,7 +186,7 @@ def main():
             recording=rec,
         )
 
-    rrd_path = save_rrd(rec, args.out)
+    rrd_path = save_rrd(rec, rrd_path)
     print(f"[wt] wrote {rrd_path}")
     print(f"     view with: rerun {rrd_path}")
 
