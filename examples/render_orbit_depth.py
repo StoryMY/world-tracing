@@ -100,9 +100,13 @@ def main():
         Image.Transform.AFFINE, tuple(inverse[:2].reshape(-1)),
         resample=Image.Resampling.BILINEAR)
     reference.save(args.out / 'reference_rgba.png')
-    reference_rgb = Image.fromarray(source_rgb).transform((width,height),
+    reference_original = Image.fromarray(source_rgb).transform((width,height),
         Image.Transform.AFFINE, tuple(inverse[:2].reshape(-1)),
         resample=Image.Resampling.BILINEAR)
+    reference_original.save(args.out / 'reference_original.png')
+    background = Image.new('RGBA', reference.size, (0,0,0,255))
+    background.alpha_composite(reference)
+    reference_rgb = background.convert('RGB')
     reference_rgb.save(args.out / 'reference.png')
     frame_ranges = []
     for i, angle in enumerate(angles):
