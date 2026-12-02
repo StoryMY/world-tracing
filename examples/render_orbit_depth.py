@@ -89,6 +89,11 @@ def main():
     points = xyz[valid]
     angles = np.linspace(args.start_angle,args.end_angle,args.frames)
     args.out.mkdir(parents=True, exist_ok=False)
+    depth_dir = args.out / 'depth'
+    depth_npy_dir = args.out / 'depth_npy'
+    mask_dir = args.out / 'mask'
+    for directory in (depth_dir, depth_npy_dir, mask_dir):
+        directory.mkdir()
     # PIL uses pixel-edge coordinates, matching the +0.5 projection convention.
     inverse = np.linalg.inv(A)
     reference = Image.fromarray(reference_rgba).transform((width,height),
@@ -105,7 +110,7 @@ def main():
         good = np.isfinite(d)
         if not good.any():
             p.error(f'Frame {i} has no visible geometry; adjust the camera trajectory')
-        np.save(args.out / f'depth_{i:04d}.npy', d)
+        np.save(depth_npy_dir / f'depth_{i:04d}.npy', d)
         near = args.near if args.near is not None else float(d[good].min())
         far = args.far if args.far is not None else float(d[good].max())
         if not np.isfinite([near,far]).all() or far < near:
@@ -116,8 +121,8 @@ def main():
             gray[good] = 255  # Constant-depth surface; avoid division by zero.
         else:
             gray[good] = (np.clip((far-d[good])/(far-near),0,1)*255).astype(np.uint8)
-        Image.fromarray(np.repeat(gray[...,None],3,axis=-1)).save(args.out / f'depth_{i:04d}.png')
-        Image.fromarray(good.astype(np.uint8)*255).save(args.out / f'mask_{i:04d}.png')
+        Image.fromarray(np.repeat(gray[...,None],3,axis=-1)).save(depth_dir / f'depth_{i:04d}.png')
+        Image.fromarray(good.astype(np.uint8)*255).save(mask_dir / f'mask_{i:04d}.png')
         if i == 0:
             Image.blend(reference_rgb, Image.fromarray(np.repeat(gray[...,None],3,axis=-1)),0.5).save(args.out / 'alignment_preview.png')
     (args.out / 'camera.json').write_text(json.dumps(dict(pivot=pivot.tolist(),
@@ -127,7 +132,7 @@ def main():
         near_override=args.near, far_override=args.far, coordinates='RDF',
         camera_rule='R=yaw(angle); C=pivot-R@pivot; camera_points=(points-C)@R'), indent=2))
     if args.mp4:
-        subprocess.run(['ffmpeg','-n','-framerate',str(args.fps),'-i',str(args.out/'depth_%04d.png'),
+        subprocess.run(['ffmpeg','-n','-framerate',str(args.fps),'-i',str(depth_dir/'depth_%04d.png'),
             '-frames:v',str(args.frames),'-c:v','libx264','-crf','10','-pix_fmt','yuv420p',str(args.out/'orbit_depth.mp4')], check=True)
     print(f'Saved {args.frames} frames to {args.out}; pivot={pivot}; per-frame min/max normalization')
 
