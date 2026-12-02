@@ -3,14 +3,15 @@ from pathlib import Path
 import numpy as np
 
 
-def export_geometry(xyz, mask, rgb, K, *, seed, config, npz=None, ply=None):
+def export_geometry(xyz, mask, rgb, K, *, seed, config, npz=None, ply=None, metadata=None):
     valid = mask.astype(bool) & np.isfinite(xyz).all(-1) & (xyz[..., 2] > 0)
     if npz is not None:
         Path(npz).parent.mkdir(parents=True, exist_ok=True)
         with open(npz, 'wb') as f:
             np.savez_compressed(f, xyz=xyz.astype(np.float32), mask=valid,
                                 rgb=rgb, K=K, seed=seed, config=config,
-                                coordinates='RDF: x right, y down, z forward')
+                                coordinates='RDF: x right, y down, z forward',
+                                **(metadata or {}))
     if ply is not None:
         layer, y, x = np.nonzero(valid)
         points = xyz[valid]

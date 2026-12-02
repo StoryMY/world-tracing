@@ -39,7 +39,9 @@ def main():
     p.add_argument('--out', type=Path, default=None, help='Output directory (default: orbit/ beside the input NPZ)')
     p.add_argument('--frames', type=int, default=81)
     p.add_argument('--fps', type=float, default=16)
-    p.add_argument('--start-angle', type=float, default=-20)
+    p.add_argument('--start-angle', type=float, default=0)
+    p.add_argument('--framing', choices=['original', 'model'], default='original',
+                   help='Original input composition (requires new NPZ metadata), or model square')
     p.add_argument('--end-angle', type=float, default=20)
     p.add_argument('--pivot', type=float, nargs=3, help='Override center XYZ')
     p.add_argument('--width', type=int)
@@ -55,6 +57,17 @@ def main():
         p.error('frames/fps must be positive; splat-radius must be nonnegative')
     with np.load(args.npz, allow_pickle=False) as data:
         xyz, mask, K = data['xyz'], data['mask'].astype(bool), data['K'].astype(float)
+        if args.framing == 'original':
+            if not {'original_rgb', 'original_rgba', 'original_to_model'}.issubset(data.files):
+                p.error('Original framing requires re-exporting NPZ with infer_rgba.py; use --framing model for older NPZ')
+            reference_rgba = data['original_rgba'].copy()
+            source_rgb = data['original_rgb'].copy()
+            original_to_model = data['original_to_model'].copy()
+        else:
+            reference_rgb = data['rgb'].copy()
+            source_rgb = reference_rgb
+            reference_rgba = np.concatenate([reference_rgb, np.full(reference_rgb.shape[:2]+(1,),255,np.uint8)], axis=-1)
+            original_to_model = np.eye(3)
     if xyz.ndim != 4 or xyz.shape[-1] != 3 or mask.shape != xyz.shape[:-1] or K.shape != (3,3):
         p.error('Expected static xyz [L,H,W,3], mask [L,H,W], K [3,3]')
     valid = mask & np.isfinite(xyz).all(-1) & (xyz[...,2]>0)
@@ -64,16 +77,28 @@ def main():
         p.error('Layer 0 has no valid points')
     idx = np.argmin((yy-h//2)**2+(xx-w//2)**2)
     pivot = np.array(args.pivot) if args.pivot else xyz[0,yy[idx],xx[idx]].astype(float)
-    width, height = args.width or w, args.height or h
+    ref_h, ref_w = reference_rgba.shape[:2]
+    width, height = args.width or ref_w, args.height or ref_h
     if width < 1 or height < 1 or (args.mp4 and (width%2 or height%2)):
         p.error('Dimensions must be positive and even for MP4')
     # Uniform resize and centered framing preserve aspect ratio and geometry.
-    scale = min(width/w, height/h)
-    A = np.array([[scale,0,(width-scale*w)/2], [0,scale,(height-scale*h)/2], [0,0,1]])
-    K = A @ K
+    scale = min(width/ref_w, height/ref_h)
+    A = np.array([[scale,0,(width-scale*ref_w)/2], [0,scale,(height-scale*ref_h)/2], [0,0,1]])
+    model_to_output = A @ np.linalg.inv(original_to_model)
+    K = model_to_output @ K
     points = xyz[valid]
     angles = np.linspace(args.start_angle,args.end_angle,args.frames)
     args.out.mkdir(parents=True, exist_ok=False)
+    # PIL uses pixel-edge coordinates, matching the +0.5 projection convention.
+    inverse = np.linalg.inv(A)
+    reference = Image.fromarray(reference_rgba).transform((width,height),
+        Image.Transform.AFFINE, tuple(inverse[:2].reshape(-1)),
+        resample=Image.Resampling.BILINEAR)
+    reference.save(args.out / 'reference_rgba.png')
+    reference_rgb = Image.fromarray(source_rgb).transform((width,height),
+        Image.Transform.AFFINE, tuple(inverse[:2].reshape(-1)),
+        resample=Image.Resampling.BILINEAR)
+    reference_rgb.save(args.out / 'reference.png')
     frame_ranges = []
     for i, angle in enumerate(angles):
         d = render(points,K,pivot,angle,height,width,args.splat_radius)
@@ -93,9 +118,12 @@ def main():
             gray[good] = (np.clip((far-d[good])/(far-near),0,1)*255).astype(np.uint8)
         Image.fromarray(np.repeat(gray[...,None],3,axis=-1)).save(args.out / f'depth_{i:04d}.png')
         Image.fromarray(good.astype(np.uint8)*255).save(args.out / f'mask_{i:04d}.png')
+        if i == 0:
+            Image.blend(reference_rgb, Image.fromarray(np.repeat(gray[...,None],3,axis=-1)),0.5).save(args.out / 'alignment_preview.png')
     (args.out / 'camera.json').write_text(json.dumps(dict(pivot=pivot.tolist(),
         center_pixel=[int(xx[idx]),int(yy[idx])], K=K.tolist(), angles=angles.tolist(),
-        fps=args.fps, normalization='per_frame_minmax', frame_ranges=frame_ranges,
+        fps=args.fps, framing=args.framing, model_to_output=model_to_output.tolist(),
+        normalization='per_frame_minmax', frame_ranges=frame_ranges,
         near_override=args.near, far_override=args.far, coordinates='RDF',
         camera_rule='R=yaw(angle); C=pivot-R@pivot; camera_points=(points-C)@R'), indent=2))
     if args.mp4:

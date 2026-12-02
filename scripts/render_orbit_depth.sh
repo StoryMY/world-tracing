@@ -9,8 +9,8 @@ python examples/render_orbit_depth.py \
   --npz outputs/portrait/geometry.npz \
   --frames 81 \
   --fps 16 \
-  --start-angle -20 \
-  --end-angle 20 \
+  --start-angle 0 \
+  --end-angle 360 \
   --width 480 \
   --height 832 \
   --mp4

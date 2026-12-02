@@ -38,12 +38,13 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from PIL import Image
 
 from wt import inference_diffusion, solve_intrinsics_from_xyz
 from wt.geometry_export import export_geometry
 from wt.checkpoint import DEFAULT_CONFIGS, build_model_and_load_ckpt
 from wt.cli import add_common_args, resolve_bg_color, resolve_seeds
-from wt.data import load_rgba_image, preprocess_rgba_for_model
+from wt.data import load_rgba_image, preprocess_rgba_for_model, compute_object_crop
 from wt.inference import _bypass_activation_checkpointing
 from wt.viz import (
     init_recording,
@@ -93,8 +94,24 @@ def main():
     model, cfg = build_model_and_load_ckpt(args.config, args.ckpt, device)
 
     rgba = load_rgba_image(args.image, auto_alpha=not args.no_auto_alpha)
+    with Image.open(args.image) as source_image:
+        original_rgb = np.array(source_image.convert('RGB'))
     print(f"[wt] input image: {rgba.shape}")
     bg_color = resolve_bg_color(args, cfg)
+    original_h, original_w = rgba.shape[:2]
+    if not args.no_center_crop:
+        crop_y, crop_x, crop_side = compute_object_crop(rgba, args.crop_ratio)
+        crop_w = crop_h = crop_side
+    else:
+        crop_y = crop_x = 0
+        crop_h, crop_w = original_h, original_w
+    sx, sy = cfg['image_size'] / crop_w, cfg['image_size'] / crop_h
+    original_to_model = np.array([[sx, 0, -sx*crop_x],
+                                  [0, sy, -sy*crop_y], [0, 0, 1]], dtype=np.float64)
+    geometry_metadata = dict(original_rgba=rgba, original_rgb=original_rgb,
+        original_size=np.array([original_w, original_h]),
+        crop_xywh=np.array([crop_x, crop_y, crop_w, crop_h]),
+        original_to_model=original_to_model)
 
     rgb_t, mask_t, intr_t = preprocess_rgba_for_model(
         rgba,
@@ -102,6 +119,7 @@ def main():
         num_layers=cfg["model_kwargs"]["num_layers"],
         alpha_erode_px=args.alpha_erode,
         center_crop=not args.no_center_crop,
+        max_object_ratio=args.crop_ratio,
         bg_color=bg_color,
     )
 
@@ -150,7 +168,8 @@ def main():
                 return path
             return path.with_name(f"{path.stem}_seed{seed}{path.suffix}")
         export_geometry(xyz, mask, rgb_for_viz, K, seed=seed, config=args.config,
-                        npz=output_path(args.npz), ply=output_path(args.ply))
+                        npz=output_path(args.npz), ply=output_path(args.ply),
+                        metadata=geometry_metadata)
     if len(seeds) == 1:
         if args.layer_timeline:
             rec = init_recording_layer_timeline(
