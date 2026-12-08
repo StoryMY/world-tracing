@@ -479,3 +479,21 @@ The model architecture borrows from:
 * [Wan 2.1](https://github.com/Wan-Video/Wan2.1) (timestep embedding + initialisation)
 
 We thank the authors for releasing their code.
+
+## Orbit depth rendering
+
+Render static `geometry.npz` into depth frames and an MP4:
+
+```bash
+# Latitude orbit: 0 = equator; positive/negative = ascend/descend, then orbit.
+bash scripts/render_orbit_depth.sh --latitude 0 --out outputs/portrait/orbit
+
+# Wave orbit with equal arc-length sampling.
+bash scripts/render_wave_depth.sh --wave-amplitude 40 --wave-cycles 3 --out outputs/portrait/wave
+```
+
+Both scripts default to 158 frames, 24 FPS and 768 × 1344, with every camera
+looking at the pivot. Latitude transitions share the total frame budget.
+Edit the input path in the scripts or pass `--npz`; use a new output directory
+for each run. See the script comments and `python examples/render_orbit_depth.py --help`
+for parameters.

@@ -1,7 +1,8 @@
 """Render a static World Tracing NPZ into grayscale orbit depth frames/video.
 
 Camera coordinates: right/down/forward. Positive yaw rotates the camera
-around the pivot about +Y. Angles include both endpoints (360 repeats frame 0).
+around the pivot about +Y; positive elevation moves upward (-Y).
+Every pose looks at the pivot. Both trajectory endpoints are included.
 """
 import argparse
 import json
@@ -9,12 +10,12 @@ from pathlib import Path
 import subprocess
 import numpy as np
 from PIL import Image
+from orbit_trajectory import sample_trajectory
 
 
-def render(points, K, pivot, angle, height, width, radius):
-    a = np.deg2rad(angle)
-    R = np.array([[np.cos(a),0,np.sin(a)], [0,1,0], [-np.sin(a),0,np.cos(a)]])
-    camera = pivot - R @ pivot
+def render(points, K, camera_to_world, height, width, radius):
+    R = camera_to_world[:3, :3]
+    camera = camera_to_world[:3, 3]
     p = (points - camera) @ R
     p = p[np.isfinite(p).all(1) & (p[:,2] > 1e-6)]
     q = p @ K.T
@@ -37,12 +38,18 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--npz', required=True, type=Path)
     p.add_argument('--out', type=Path, default=None, help='Output directory (default: orbit/ beside the input NPZ)')
-    p.add_argument('--frames', type=int, default=81)
-    p.add_argument('--fps', type=float, default=16)
+    p.add_argument('--frames', type=int, default=158)
+    p.add_argument('--fps', type=float, default=24)
     p.add_argument('--start-angle', type=float, default=0)
     p.add_argument('--framing', choices=['original', 'model'], default='original',
                    help='Original input composition (requires new NPZ metadata), or model square')
-    p.add_argument('--end-angle', type=float, default=20)
+    p.add_argument('--end-angle', type=float, default=360)
+    p.add_argument('--trajectory', choices=['latitude', 'wave'], default='latitude')
+    p.add_argument('--latitude', type=float, default=0, help='Target elevation relative to the initial camera, degrees')
+    p.add_argument('--wave-amplitude', type=float, default=40, help='Wave elevation amplitude, degrees')
+    p.add_argument('--wave-cycles', type=float, default=3, help='Wave cycles over normalized time [0,1]')
+    p.add_argument('--sampling', choices=['time', 'arc'], default='time', help='Wave parameter sampling')
+    p.add_argument('--transition-intervals', type=int, help='Latitude ascent/descent intervals, included in frames; default proportional to path length')
     p.add_argument('--pivot', type=float, nargs=3, help='Override center XYZ')
     p.add_argument('--width', type=int)
     p.add_argument('--height', type=int)
@@ -87,7 +94,13 @@ def main():
     model_to_output = A @ np.linalg.inv(original_to_model)
     K = model_to_output @ K
     points = xyz[valid]
-    angles = np.linspace(args.start_angle,args.end_angle,args.frames)
+    try:
+        track = sample_trajectory(pivot, args.frames, args.trajectory,
+            args.start_angle, args.end_angle, args.latitude, args.wave_amplitude,
+            args.wave_cycles, args.sampling, args.transition_intervals)
+    except ValueError as exc:
+        p.error(str(exc))
+    angles = track['azimuth']
     args.out.mkdir(parents=True, exist_ok=False)
     depth_dir = args.out / 'depth'
     depth_npy_dir = args.out / 'depth_npy'
@@ -109,8 +122,8 @@ def main():
     reference_rgb = background.convert('RGB')
     reference_rgb.save(args.out / 'reference.png')
     frame_ranges = []
-    for i, angle in enumerate(angles):
-        d = render(points,K,pivot,angle,height,width,args.splat_radius)
+    for i, pose in enumerate(track['camera_to_world']):
+        d = render(points,K,pose,height,width,args.splat_radius)
         good = np.isfinite(d)
         if not good.any():
             p.error(f'Frame {i} has no visible geometry; adjust the camera trajectory')
@@ -134,7 +147,12 @@ def main():
         fps=args.fps, framing=args.framing, model_to_output=model_to_output.tolist(),
         normalization='per_frame_minmax', frame_ranges=frame_ranges,
         near_override=args.near, far_override=args.far, coordinates='RDF',
-        camera_rule='R=yaw(angle); C=pivot-R@pivot; camera_points=(points-C)@R'), indent=2))
+        trajectory=args.trajectory, sampling=args.sampling,
+        wave_amplitude=args.wave_amplitude, wave_cycles=args.wave_cycles,
+        latitude=args.latitude,
+        **{key: value.tolist() if isinstance(value, np.ndarray) else value
+           for key, value in track.items()},
+        camera_rule='camera_to_world columns: right/down/forward/position; camera_points=(points-position)@R; forward=normalize(pivot-position)'), indent=2))
     if args.mp4:
         subprocess.run(['ffmpeg','-n','-framerate',str(args.fps),'-i',str(depth_dir/'depth_%04d.png'),
             '-frames:v',str(args.frames),'-c:v','libx264','-crf','10','-pix_fmt','yuv420p',str(args.out/'orbit_depth.mp4')], check=True)
